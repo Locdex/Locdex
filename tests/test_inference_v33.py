@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from pathlib import Path
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import locdex.runtime.llama_cpp as runtime_module
 from locdex.runtime.hardware import HardwareProfile
@@ -41,6 +42,37 @@ def test_plan_inference_for_cpu_smoke(monkeypatch, tmp_path):
     assert plan.n_ctx == 4096
     assert plan.n_threads == 2
     assert plan.n_gpu_layers == 0
+
+
+def test_session_retries_same_model_on_cpu_after_gpu_load_failure(monkeypatch):
+    plan = InferencePlan(
+        model_key="smoke",
+        model_path="smoke.gguf",
+        backend="cuda",
+        n_ctx=4096,
+        n_threads=2,
+        n_gpu_layers=-1,
+        max_tokens=32,
+        temperature=0.1,
+    )
+    monkeypatch.setattr(runtime_module, "plan_inference", lambda **kwargs: plan)
+
+    cpu_model = Mock()
+    cpu_model.create_chat_completion.return_value = {
+        "choices": [{"message": {"content": "ready"}}],
+    }
+    load = Mock(side_effect=[RuntimeError("GPU unavailable"), cpu_model])
+    monkeypatch.setitem(sys.modules, "llama_cpp", SimpleNamespace(Llama=load))
+
+    session = runtime_module.LlamaCppSession()
+    result = session.chat([{"role": "user", "content": "ping"}])
+
+    common = {"model_path": "smoke.gguf", "n_ctx": 4096, "n_threads": 2, "verbose": False}
+    assert load.call_args_list == [
+        call(**common, n_gpu_layers=-1),
+        call(**common, n_gpu_layers=0),
+    ]
+    assert result["text"] == "ready"
 
 
 def test_run_prompt_returns_chat_text(monkeypatch):
